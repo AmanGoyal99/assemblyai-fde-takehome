@@ -1,0 +1,135 @@
+# Relay × AssemblyAI: integration guide
+
+For Relay's engineering team. Goal: AssemblyAI speech-to-text (STT) and text-to-speech (TTS) selectable in Relay, live in two weeks with three engineers.
+
+Working code for everything below is in [`voice_loop.py`](voice_loop.py). It runs one phone-call turn end to end in one short file.
+
+## Your four questions, answered
+
+**1. "We run our own VAD and turn detection. Does your model support that?"**
+Yes. Connect with `mode=manual` and our turn detection is switched off. When your detector decides the caller is done, send `{"type": "ForceEndpoint"}` and you get the final transcript back right away. Partial transcripts keep arriving while the caller speaks, so your detector can use the text too.
+
+**2. "How do you handle concurrency?"**
+There is no cap on open sessions. The limit is on **new sessions per minute**: 200 on a paid account, and it grows by 10% each minute you use 80% or more of it. STT and TTS are counted separately, with the same numbers. Because you resell on one API key, all your customers share this one limit, so tell me your expected peak of new calls per minute and I will get the starting limit raised before launch at no cost.
+
+**3. "English, plus a growing Spanish segment?"**
+Works with no configuration. The STT model follows English and Spanish, including mid-sentence switches, and reports the language of each turn. TTS speaks both.
+
+**4. "What can we let users configure?"**
+Three settings at launch: language, key terms, and voice. The full list is in [Launch versus later](#launch-versus-later).
+
+## How it fits your stack
+
+One STT session and one TTS session per call. Both are WebSockets, opened when the call starts and closed when it ends. Relay sits in the middle of everything: AssemblyAI never talks to the caller or to your LLM directly.
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant R as Relay backend
+    participant S as AssemblyAI STT
+    participant L as Your LLM
+    participant T as AssemblyAI TTS
+
+    C->>R: 1. Caller audio
+    R->>S: 2. Audio in 50–100 ms messages
+    S-->>R: 3. Partial transcripts
+    Note over R: 4. Your turn detector ends the turn
+    R->>S: 5. ForceEndpoint
+    S-->>R: 6. Final transcript (Turn, end_of_turn = true)
+    R->>L: 7. Final transcript
+    L-->>R: 8. Reply text
+    R->>T: 9. Reply text (Generate, then Flush)
+    T-->>R: 10. Reply audio
+    R->>C: 11. Reply audio
+```
+
+The same flow as a list, with the exact message names:
+
+| Step | From → to | What is sent |
+| - | - | - |
+| 1 | Caller → Relay | Audio from Twilio or the browser. |
+| 2 | Relay → STT | The same audio, in binary messages of 50–100 ms each. |
+| 3 | STT → Relay | `Turn` messages with `end_of_turn: false`. These are partial transcripts. |
+| 4 | Inside Relay | Your VAD and turn detector decide the caller has finished. |
+| 5 | Relay → STT | `{"type": "ForceEndpoint"}` |
+| 6 | STT → Relay | One `Turn` message with `end_of_turn: true`. This is the final transcript. |
+| 7 | Relay → LLM | The final transcript only, never the partials. |
+| 8 | LLM → Relay | Reply text. |
+| 9 | Relay → TTS | `Generate` with the text, then `Flush`. |
+| 10 | TTS → Relay | Reply audio, as binary messages. |
+| 11 | Relay → Caller | The same audio, back to Twilio or the browser. |
+
+**Barge-in:** if the caller starts speaking during steps 10–11, send `Cancel` to TTS and `clear` to Twilio, then carry on from step 2.
+
+| | Twilio calls (70%) | Browser WebRTC calls (30%) |
+| - | - | - |
+| Audio to STT | `encoding=pcm_mulaw`, `sample_rate=8000`. Forward Twilio's audio as is, no transcoding. | `encoding=opus` if your media server gives you raw Opus packets (one packet per message). Otherwise `pcm_s16le` at 16 kHz. |
+| Audio from TTS | `encoding=pcm_mulaw`, `sample_rate=8000`. Send straight back to Twilio. | `pcm_s16le` at 24 or 48 kHz, then encode to Opus as you do today. |
+
+## Decisions you need to make
+
+| # | Decision | My recommendation |
+| - | - | - |
+| 1 | **Whose turn detection?** Yours (`mode=manual`) or ours (`mode=balanced`). | **Launch on yours.** It changes nothing in your orchestration. After launch, offer ours as a per-agent option: it holds a turn open while a caller reads out a phone number or email, which is where most turn-detection errors happen. |
+| 2 | **Which STT model?** | `assemblyai-stt-3-7-realtime-agent`. It is our voice-agent model and the only one that supports `mode=manual`. |
+| 3 | **How to handle language?** Auto-detect, or let the customer pick. | **Default to auto** (send no `language_codes`). Let customers pin one language, for example `["es"]`, when they know it. Do not send two codes such as `["en","es"]`: it can transcribe speech in the wrong language. |
+| 4 | **TTS over WebSocket or HTTP?** | **WebSocket, one session per call.** Text can be streamed in as your LLM writes it, and `Cancel` stops speech for barge-in. Opening a connection per sentence is slower and burns your new-session limit. |
+| 5 | **What do users configure at launch?** | Language, key terms, voice. See the next section. |
+| 6 | **How do you meter customers for resale?** | Record two numbers per call against your customer ID: `session_duration_seconds` from the STT `Termination` message and `total_input_char_length` from the TTS `Termination` message. These are exactly what we bill you on. |
+| 7 | **What starting rate limit do you need?** | Send me your peak new calls per minute. I will have the limit set above it before launch. |
+
+## Launch versus later
+
+**Needed for launch**
+
+- STT adapter: connect, stream audio, `ForceEndpoint` from your turn detector, handle the final `Turn`, `Terminate` on hangup.
+- TTS adapter: one session per call, stream audio out, `Cancel` on barge-in.
+- Both audio paths (Twilio mu-law, WebRTC).
+- Three user settings:
+  - **Language:** auto (default), English, or Spanish.
+  - **Key terms** (`keyterms_prompt`): up to 100 terms of 50 characters or less each, for names, brands and product words. Start with none and add only what the model gets wrong. Let customers fill this per call from their own records, not only as one fixed list. On a voice agent I run for a real estate client, the list is built for each call from the street, city and property name on file for that caller, and that is what fixed misheard addresses.
+  - **Voice** (`voice_id`): a short list of English and Spanish voices.
+- Error handling and backoff (see [Things that will bite you](#things-that-will-bite-you)).
+- Per-customer metering (decision 6).
+
+**Can come later**
+
+- AssemblyAI turn detection as a per-agent option (decision 1).
+- Context prompt (`prompt`): one short description of the call, to improve accuracy.
+- Changing settings mid-call with `UpdateConfiguration`, for example new key terms at each stage of a call flow.
+- Voice Focus (background-noise suppression), PII redaction, and Medical Mode (a paid add-on for medication names).
+- More languages: STT covers 32, TTS covers 25.
+- EU data residency (`streaming.eu.assemblyai.com`, `tts.eu.assemblyai.com`).
+- Cloned voices.
+
+## Two-week plan for three engineers
+
+| | Engineer A | Engineer B | Engineer C |
+| - | - | - | - |
+| **Week 1** | STT adapter with `mode=manual`, from `voice_loop.py` | TTS adapter with barge-in | Twilio audio path end to end |
+| **Week 2** | WebRTC audio path | User settings and metering | Load test at peak new calls per minute, error handling, launch checklist |
+
+I will join a daily 15-minute check-in for both weeks and review the adapter pull requests.
+
+## Things that will bite you
+
+- **Always send `Terminate` on hangup.** STT is billed for the time the socket is open, not for audio sent. A session left open closes itself after 3 hours and is billed for all of it.
+- **Hitting the rate limit looks like an auth error.** STT closes with code `1008` and the text `Too many concurrent sessions`. Retry in the next minute only for that exact text. Any other `1008` is a key or billing problem. TTS closes with `3009`.
+- **Never reconnect in a tight loop.** Every connect counts against the new-session limit, even if the session then closes.
+- **Batch Twilio's audio.** Twilio sends 20 ms frames. STT accepts 20 to 1000 ms per message and works best at 50 to 100 ms, so send three to five frames together.
+- **A TTS session closes after 120 seconds with no messages.** Send `KeepAlive` while a caller is on hold or talking for a long time. It also has a 1-hour maximum, so reconnect on calls longer than that.
+- **Barge-in needs two steps on Twilio.** Send `Cancel` to TTS, and send Twilio a `clear` message to drop audio it has already buffered.
+- **Send finals to your LLM, not partials.** Partials are revised as more audio arrives. In my test run a partial read `415-555-5555` before the final corrected it to `415-555-0134`. If your turn detector fires in the middle of a phone number, you get the wrong number.
+- **Do not end turns too quickly.** On my own agent, a 300 ms end-of-turn timer dropped one-word answers like a quick "hello". Check your turn detector against short answers before launch.
+- **Test what the caller hears, not the text you sent.** TTS reads symbols and numbers its own way. On my agent a dash made two phrases run together, and it shipped for five days because the tests checked the written text. Listen to every scripted line once.
+- **In manual mode, ignore empty finals.** If `ForceEndpoint` arrives when nobody has spoken, you get a final with an empty transcript.
+- **Manual mode has a safety net.** If your detector never fires, the turn ends after 10 seconds of silence (`max_turn_silence`) or 60 seconds of speech.
+
+## Reference
+
+- STT WebSocket: `wss://streaming.assemblyai.com/v3/ws`
+- TTS WebSocket: `wss://tts.us.assemblyai.com/v1/ws`
+- Auth: your API key in the `Authorization` header. It stays on your servers.
+- Python SDK: `pip install assemblyai`
+- List prices: STT $0.45 per hour of session time, TTS $15 per million characters. Your partner agreement sets your actual rates.
+- Docs: [turn detection](https://www.assemblyai.com/docs/streaming/turn-detection), [rate limits](https://www.assemblyai.com/docs/streaming/rate-limits), [multilingual](https://www.assemblyai.com/docs/streaming/multilingual-transcription), [TTS quickstart](https://www.assemblyai.com/docs/tts/getting-started/quickstart), [TTS limits](https://www.assemblyai.com/docs/tts/limits)
