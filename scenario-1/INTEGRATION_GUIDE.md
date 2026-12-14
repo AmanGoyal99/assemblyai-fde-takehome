@@ -1,8 +1,8 @@
 # Relay × AssemblyAI: integration guide
 
-For Relay's engineering team. 
+-For Relay's engineering team
 
-Goal: AssemblyAI speech-to-text (STT) and text-to-speech (TTS) selectable in Relay, live in two weeks with three engineers.
+**Goal**: AssemblyAI speech-to-text (STT) and text-to-speech (TTS) selectable in Relay, live in two weeks with three engineers.
 
 Working code for everything below is in [`voice_loop.py`](voice_loop.py). It runs one phone-call turn end to end in one short file.
 
