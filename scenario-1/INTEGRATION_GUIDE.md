@@ -1,6 +1,6 @@
 # Relay × AssemblyAI: integration guide
 
--For Relay's engineering team
+For Relay's engineering team
 
 **Goal**: AssemblyAI speech-to-text (STT) and text-to-speech (TTS) selectable in Relay, live in two weeks with three engineers.
 
